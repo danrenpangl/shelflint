@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shelflint"
+version = "0.1.0"
+description = "Preflight checks for Shopify / WooCommerce / supplier product catalog CSV files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Ren Jiale" }]
+keywords = ["ecommerce", "shopify", "woocommerce", "csv", "lint", "catalog"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Internet :: WWW/HTTP",
+]
+
+[project.scripts]
+shelflint = "shelflint.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
