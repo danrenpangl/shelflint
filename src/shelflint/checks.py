@@ -30,23 +30,56 @@ ALIASES: dict[str, tuple[str, ...]] = {
         "产品描述",
         "详情",
     ),
-    "price": ("price", "variant price", "regular price", "售价", "价格", "销售价"),
+    "price": (
+        "price",
+        "variant price",
+        "regular price",
+        "售价",
+        "价格",
+        "销售价",
+        "常规售价",
+        "常规价格",
+    ),
+    "sale_price": ("sale price", "促销价格", "促销价", "特价"),
     "compare_at_price": (
         "compare at price",
         "compare-at price",
         "variant compare at price",
-        "sale price",
         "原价",
         "划线价",
         "市场价",
     ),
     "image": ("image", "image src", "image url", "image_url", "images", "图片", "主图", "图片链接"),
     "image_alt": ("image alt text", "image alt", "alt text", "alt", "图片alt", "图片说明"),
-    "weight": ("weight", "variant grams", "grams", "重量", "重量(g)", "重量（g）"),
+    "weight": (
+        "weight",
+        "weight (kg)",
+        "weight (lbs)",
+        "variant grams",
+        "grams",
+        "重量",
+        "重量(g)",
+        "重量(公斤)",
+        "重量(kg)",
+    ),
     "inventory": ("inventory", "stock", "inventory quantity", "variant inventory qty", "库存", "库存数量"),
-    "category": ("category", "categories", "product category", "type", "类目", "分类", "产品类目"),
+    "category": ("category", "categories", "product category", "类目", "分类", "产品类目"),
     "brand": ("brand", "vendor", "品牌", "厂商"),
-    "gtin": ("gtin", "barcode", "variant barcode", "upc", "ean", "isbn", "条码", "条形码"),
+    "gtin": (
+        "gtin",
+        "gtin, upc, ean or isbn",
+        "gtin、upc、ean 或 isbn",
+        "barcode",
+        "variant barcode",
+        "upc",
+        "ean",
+        "isbn",
+        "条码",
+        "条形码",
+    ),
+    # WooCommerce row type: simple / variable / variation. Variation rows
+    # inherit description, category and images from their parent product.
+    "row_type": ("type", "类型"),
 }
 
 # Claims that marketplaces and regulators routinely ask sellers to prove.
@@ -59,7 +92,13 @@ RISKY_CLAIMS: tuple[tuple[str, str], ...] = (
     (r"100%\s*(safe|non[\s-]?toxic|natural|organic)", "100% safe/natural/organic"),
     (r"non[\s-]?toxic", "non-toxic"),
     (r"antibacterial|anti[\s-]?bacterial|kills?\s+99", "antibacterial / kills 99%"),
-    (r"\bcures?\b|\btreats?\b|\bheals?\b", "cure/treat/heal"),
+    # "treat" alone is usually the snack noun in pet catalogs ("treat puzzle",
+    # "dry treats"), so only flag it in a medical context.
+    (
+        r"\bcures?\b|\bheals?\b|\bhealing\b"
+        r"|\btreat(?:s|ed|ing|ment)?\s+(?:for\s+)?(?:anxiety|infection|disease|illness|pain|allerg\w*|diarrh\w*|vomit\w*|inflammation|arthritis|skin|ear|eye)",
+        "cure/treat/heal",
+    ),
     (r"waterproof", "waterproof (state the IP rating)"),
     (r"guaranteed|money[\s-]?back guarantee", "guaranteed"),
     (r"#\s?1\b|number one|best[\s-]?selling|world'?s best", "#1 / best-selling"),
@@ -177,9 +216,16 @@ def read_rows(path: str | Path) -> tuple[list[dict[str, str]], list[str]]:
     return rows, headers
 
 
+def _normalise_header(header: str) -> str:
+    # WooCommerce localised exports mix full-width and half-width punctuation,
+    # e.g. 重量（公斤） vs 重量(公斤); treat them as the same header.
+    text = header.lower().replace("（", "(").replace("）", ")")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def map_fields(headers: list[str]) -> dict[str, str]:
     """Return {canonical_field: actual_header} for headers we recognise."""
-    lowered = {h.lower(): h for h in headers}
+    lowered = {_normalise_header(h): h for h in headers}
     mapped: dict[str, str] = {}
     for canonical, aliases in ALIASES.items():
         for alias in aliases:
@@ -234,6 +280,9 @@ def audit(
         title = get(row, "title")
         description = get(row, "description")
         label = sku or f"row {line}"
+        row_type = get(row, "row_type").lower()
+        is_variation = row_type == "variation"
+        is_variable_parent = row_type == "variable"
 
         # --- identity ---------------------------------------------------
         if "sku" in mapped and not sku:
@@ -248,9 +297,9 @@ def audit(
             else:
                 seen_sku[key] = line
 
-        if "title" in mapped and not title:
+        if "title" in mapped and not title and not is_variation:
             add("error", "missing_title", line, label, "title", "Title is empty.")
-        if title:
+        if title and not is_variation:
             if len(title) > max_title_chars:
                 add("warning", "title_too_long", line, label, "title",
                     f"Title is {len(title)} characters (limit {max_title_chars}).",
@@ -271,12 +320,14 @@ def audit(
         if "price" in mapped:
             raw_price = get(row, "price")
             price = _number(raw_price)
-            if not raw_price:
+            if not raw_price and not is_variable_parent:
+                # A variable parent carries no price of its own in WooCommerce;
+                # its variations do.
                 add("error", "missing_price", line, label, "price", "Price is empty.")
-            elif price is None:
+            elif raw_price and price is None:
                 add("error", "invalid_price", line, label, "price",
                     f"Price {raw_price!r} is not a number.")
-            elif price <= 0:
+            elif price is not None and price <= 0:
                 add("error", "zero_price", line, label, "price",
                     "Price is zero or negative.", "A $0 product can be ordered for free.")
             compare = _number(get(row, "compare_at_price"))
@@ -284,9 +335,14 @@ def audit(
                 add("warning", "compare_at_not_higher", line, label, "compare_at_price",
                     "Compare-at price is not higher than the price.",
                     "A fake discount looks broken and can violate marketplace rules.")
+            sale = _number(get(row, "sale_price"))
+            if price is not None and sale is not None and sale >= price:
+                add("warning", "sale_price_not_lower", line, label, "sale_price",
+                    "Sale price is not lower than the regular price.",
+                    "Customers see a 'sale' that saves nothing; fix or remove it.")
 
         # --- image --------------------------------------------------------
-        if "image" in mapped:
+        if "image" in mapped and not is_variation:
             image = _first_image(get(row, "image"))
             if not image:
                 add("error", "missing_image", line, label, "image",
@@ -303,7 +359,7 @@ def audit(
                     "Alt text helps search engines and screen readers.")
 
         # --- description --------------------------------------------------
-        if "description" in mapped:
+        if "description" in mapped and not is_variation:
             plain = HTML_RE.sub(" ", description).strip()
             if not plain:
                 add("warning", "missing_description", line, label, "description",
@@ -346,10 +402,10 @@ def audit(
         if "weight" in mapped:
             raw_weight = get(row, "weight")
             weight = _number(raw_weight)
-            if not raw_weight:
+            if not raw_weight and not is_variation:
                 add("warning", "missing_weight", line, label, "weight",
                     "Weight is empty.", "Shipping quotes and labels need a weight.")
-            elif weight is None or weight <= 0:
+            elif raw_weight and (weight is None or weight <= 0):
                 add("warning", "invalid_weight", line, label, "weight",
                     f"Weight {raw_weight!r} is not a positive number.")
         if "inventory" in mapped:
@@ -358,10 +414,10 @@ def audit(
             if raw_stock and (stock is None or stock < 0 or stock != int(stock)):
                 add("warning", "invalid_inventory", line, label, "inventory",
                     f"Inventory {raw_stock!r} is not a non-negative whole number.")
-        if "category" in mapped and not get(row, "category"):
+        if "category" in mapped and not get(row, "category") and not is_variation:
             add("info", "missing_category", line, label, "category",
                 "Category is empty.", "Uncategorised products are hard to browse and filter.")
-        if "gtin" in mapped and not get(row, "gtin"):
+        if "gtin" in mapped and not get(row, "gtin") and not is_variation:
             add("info", "missing_gtin", line, label, "gtin",
                 "GTIN/barcode is empty.",
                 "Google Shopping and Meta feeds often require a GTIN or an exemption.")
