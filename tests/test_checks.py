@@ -72,6 +72,69 @@ class AuditTests(unittest.TestCase):
             "untranslated_text", codes(audit(rows, HEADERS, target_lang="off"))
         )
 
+    def test_woocommerce_chinese_export_headers(self):
+        # Real WooCommerce zh-CN export: full-width punctuation, localised
+        # price/weight/GTIN headers, and variation rows that inherit fields.
+        headers = [
+            "类型", "SKU", "GTIN、UPC、EAN 或 ISBN", "名称", "描述",
+            "重量（公斤）", "促销价格", "常规售价", "分类", "图片", "库存",
+        ]
+        rows = [
+            {
+                "类型": "variable", "SKU": "TENT-1", "GTIN、UPC、EAN 或 ISBN": "",
+                "名称": "Foldable Pet Tent",
+                "描述": "A foldable tent with an arched frame and an open front for cats.",
+                "重量（公斤）": "", "促销价格": "", "常规售价": "",
+                "分类": "Cat Essentials", "图片": "https://example.com/tent.jpg",
+                "库存": "100",
+            },
+            {
+                "类型": "variation", "SKU": "TENT-1-GRY",
+                "GTIN、UPC、EAN 或 ISBN": "", "名称": "Foldable Pet Tent - Grey",
+                "描述": "", "重量（公斤）": "", "促销价格": "44.90",
+                "常规售价": "39.90", "分类": "", "图片": "", "库存": "100",
+            },
+        ]
+        report = audit(rows, headers)
+        self.assertEqual(report.fields_mapped["price"], "常规售价")
+        self.assertEqual(report.fields_mapped["weight"], "重量（公斤）")
+        # Variable parent has no price of its own; variation inherits the rest.
+        self.assertNotIn("missing_price", codes(report))
+        self.assertNotIn("invalid_price", codes(report))
+        self.assertNotIn("invalid_weight", codes(report))
+        self.assertNotIn("missing_description", codes(report))
+        self.assertNotIn("missing_image", codes(report))
+        self.assertNotIn("missing_category", codes(report))
+        # Sale price above regular price is a fake sale.
+        self.assertIn("sale_price_not_lower", codes(report))
+        self.assertIn("missing_weight", codes(report))
+        self.assertIn("missing_gtin", codes(report))
+
+    def test_treat_noun_is_not_a_medical_claim(self):
+        rows = [
+            {
+                "SKU": "PUZZLE-1",
+                "Title": "Rotating Treat Puzzle for Dogs",
+                "Description": "Place small dry treats in the compartments and let "
+                "your dog explore the layers during supervised play sessions.",
+                "Price": "19.90",
+                "Image Src": "https://example.com/puzzle.jpg",
+                "Weight": "300",
+            },
+            {
+                "SKU": "CALM-1",
+                "Title": "Calming Chews for Dogs",
+                "Description": "These chews treat anxiety and cure restlessness in "
+                "dogs of every size, with results you can see in a week.",
+                "Price": "24.90",
+                "Image Src": "https://example.com/chews.jpg",
+                "Weight": "200",
+            },
+        ]
+        report = audit(rows, HEADERS)
+        flagged = {i.sku for i in report.issues if i.code == "risky_claim"}
+        self.assertEqual(flagged, {"CALM-1"})
+
     def test_cli_exit_codes(self):
         self.assertEqual(main([str(ROOT / "examples" / "clean.csv")]), 0)
         self.assertEqual(main([str(ROOT / "examples" / "products.csv")]), 1)
